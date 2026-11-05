@@ -238,11 +238,13 @@ function handleWorkflow(payload, props) {
     EVENTS.forEach(function(event) {
       const item = result.events[event.key];
       const prefix = 'EV_' + event.key.toUpperCase() + '_';
-      const previous = props.getProperty(prefix + 'STATUS') || 'unknown';
       // Preserve the last known state before a manual check updates the cache.
-      if (!props.getProperty(prefix + 'BROADCAST_SIGNATURE')) {
-        props.setProperty(prefix + 'BROADCAST_SIGNATURE',
-          previous === 'error' ? 'error' : (props.getProperty(prefix + 'SIGNATURE') || 'initial'));
+      const lastGoodSignature = props.getProperty(prefix + 'SIGNATURE');
+      const broadcastSignature = props.getProperty(prefix + 'BROADCAST_SIGNATURE');
+      // Older versions saved "error" as a broadcast state. Restore the last
+      // successful state so recovery does not announce unchanged slots again.
+      if (!broadcastSignature || broadcastSignature === 'error') {
+        props.setProperty(prefix + 'BROADCAST_SIGNATURE', lastGoodSignature || 'initial');
       }
       let signature;
       if (item.error) {
@@ -256,7 +258,7 @@ function handleWorkflow(payload, props) {
         props.setProperty(prefix + 'CHECKED_AT', result.checkedAt);
         writeSlots(props, event.key, item.slots);
       }
-      if (result.source === 'schedule') {
+      if (result.source === 'schedule' && !item.error) {
         if (signature !== props.getProperty(prefix + 'BROADCAST_SIGNATURE')) broadcastChanged = true;
         props.setProperty(prefix + 'BROADCAST_SIGNATURE', signature);
       }

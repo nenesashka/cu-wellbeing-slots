@@ -206,6 +206,20 @@ calls.length = 0;
 context.handleWorkflow({...changed, checked_at: checkedAt(4), source: 'schedule'}, props);
 assert.equal(messages().length, 0, 'unchanged scheduled result stays quiet');
 
+// Source failures are visible in diagnostics but must not notify every subscriber.
+calls.length = 0;
+context.handleWorkflow({...changed, checked_at: checkedAt(4.1), source: 'schedule',
+  events: {svetlana: {error: 'source_unavailable'},
+    lilia: {error: 'source_unavailable'}}}, props);
+assert.equal(messages().length, 0, 'a failed scheduled source cannot trigger a broadcast');
+assert.equal(triggers.length, 0);
+assert.equal(values.EV_LILIA_STATUS, 'error');
+context.handleWorkflow({...changed, checked_at: checkedAt(4.2), source: 'schedule'}, props);
+assert.equal(messages().length, 0, 'recovery with unchanged slots stays quiet');
+values.EV_LILIA_BROADCAST_SIGNATURE = 'error';
+context.handleWorkflow({...changed, checked_at: checkedAt(4.3), source: 'schedule'}, props);
+assert.equal(messages().length, 0, 'older saved error state does not cause a duplicate broadcast');
+
 // Missing or unknown source must also fail closed, even when availability changes.
 calls.length = 0;
 const changedAgain = {...changed, checked_at: checkedAt(5), source: undefined, events: {...changed.events,
@@ -256,13 +270,13 @@ context.handleTelegram({update_id: 502, callback_query: {id: 'admin-errors',
 assert.equal(messages().length, 0, 'admin navigation edits the current message');
 assert.equal(edits().length, 1);
 assert.match(edits()[0].payload.text, /Лилия Павлова/);
-assert.match(edits()[0].payload.text, /Сегодня: 1/);
+assert.match(edits()[0].payload.text, /Сегодня: 3/);
 calls.length = 0;
 context.handleTelegram({update_id: 5021, callback_query: {id: 'admin-checks',
   from: {id: 101}, data: 'admin_checks',
   message: {chat: {id: 101, type: 'private'}, message_id: adminMessageId}}}, props);
 assert.match(edits()[0].payload.text, /Запросов на ручную проверку: 2/);
-assert.match(edits()[0].payload.text, /Ошибок источников: 1/);
+assert.match(edits()[0].payload.text, /Ошибок источников: 3/);
 
 context.UrlFetchApp.fetch = () => ({getResponseCode: () => 200, getContentText: () =>
   JSON.stringify({workflow_runs: [{created_at: checkedAt(0), event: 'schedule',

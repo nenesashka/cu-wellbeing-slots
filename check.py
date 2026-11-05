@@ -17,6 +17,7 @@ EVENTS = {
     "lilia": 3558805,
 }
 DATA_PATTERN = re.compile(r"\(function\(\)\{\s*return\s+(\{[\s\S]*?\});\s*\}\)\(\)")
+MODEL_CALLBACK = "careSlotCallback"
 
 
 def fetch_url(url, timeout):
@@ -29,11 +30,7 @@ def fetch_url(url, timeout):
         return response.read().decode("utf-8")
 
 
-def parse_event(html, event_id, now=None):
-    match = DATA_PATTERN.search(html)
-    if not match:
-        raise ValueError("Timepad registration data unavailable")
-    data = json.loads(match.group(1))
+def parse_event_data(data, event_id, now=None):
     if data.get("id") != event_id:
         raise ValueError("Wrong Timepad event")
     registration_open = data.get("reg_open")
@@ -62,16 +59,38 @@ def parse_event(html, event_id, now=None):
     return {"registration_open": registration_open or bool(slots), "slots": slots}
 
 
+def parse_event(html, event_id, now=None):
+    match = DATA_PATTERN.search(html)
+    if not match:
+        raise ValueError("Timepad registration data unavailable")
+    return parse_event_data(json.loads(match.group(1)), event_id, now)
+
+
+def parse_event_model(body, event_id, now=None):
+    prefix = MODEL_CALLBACK + "("
+    body = body.strip()
+    if not body.startswith(prefix) or not (body.endswith(")") or body.endswith(");")):
+        raise ValueError("Timepad event model unavailable")
+    suffix = 2 if body.endswith(");") else 1
+    return parse_event_data(json.loads(body[len(prefix):-suffix]), event_id, now)
+
+
 def check_event(name, event_id):
     event_url = f"https://cu-events.timepad.ru/event/{event_id}/"
+    model_url = "https://timepad.ru/api/event_model?" + urllib.parse.urlencode(
+        {"event": event_id, "response_type": "jsonp", "callback": MODEL_CALLBACK}
+    )
     translated_url = "https://translate.yandex.ru/translate?" + urllib.parse.urlencode(
         {"url": event_url, "lang": "ru-en"}
     )
-    # Timepad often blocks hosted runners. A short direct attempt keeps /check
-    # responsive, then Yandex's translated page supplies the embedded data.
-    for url, timeout in ((event_url, 12), (translated_url, 35)):
+    # The registration widget's public model contains the recurring child dates.
+    # The event page can be replaced with a CAPTCHA, and the translated view can
+    # hang, so use the model first while retaining both as fallbacks.
+    for url, timeout, parser in ((model_url, 35, parse_event_model),
+                                 (event_url, 8, parse_event),
+                                 (translated_url, 20, parse_event)):
         try:
-            return parse_event(fetch_url(url, timeout), event_id)
+            return parser(fetch_url(url, timeout), event_id)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             continue
     raise RuntimeError(f"Could not check {name}")

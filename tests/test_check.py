@@ -16,6 +16,21 @@ def page(event_id, registration_open, entries):
 
 
 class CheckTests(unittest.TestCase):
+    def test_widget_model_supplies_recurring_slots_without_loading_event_page(self):
+        body = "careSlotCallback(" + json.dumps({
+            "id": 3558805, "reg_open": False,
+            "recurring_events": [{"id": 42, "date_iso8601": "2030-11-17T16:30:00+03:00",
+                                  "tickets_limited": False, "tickets_left": None,
+                                  "unavaliable": False}]
+        }) + ");"
+        with mock.patch.object(check, "fetch_url", return_value=body) as fetch:
+            result = check.check_event("lilia", 3558805)
+        self.assertEqual([slot["id"] for slot in result["slots"]], ["42"])
+        self.assertTrue(result["registration_open"])
+        self.assertIn("/api/event_model?", fetch.call_args.args[0])
+        with self.assertRaises(ValueError):
+            check.parse_event_model(body, 3219855)
+
     def test_two_events_are_kept_distinct_and_slots_are_filtered(self):
         now = dt.datetime(2026, 10, 25, tzinfo=dt.timezone.utc)
         entries = [
