@@ -85,11 +85,11 @@ const base = {
   checked_at: checkedAt(0),
   source: 'schedule',
   events: {
-    svetlana: {registration_open: true, slots: [
+    svetlana: {registration_open: true, mode: 'очно · Центральный телеграф, медблок', slots: [
       {id: '1', start: '2030-11-16T11:15:00+03:00'},
       {id: '2', start: '2030-11-16T14:00:00+03:00'}
     ]},
-    lilia: {registration_open: false, slots: []}
+    lilia: {registration_open: false, mode: 'онлайн', slots: []}
   }
 };
 
@@ -109,6 +109,7 @@ assert.equal(triggers.length, 1);
 assert.match(messages()[0].payload.text, /^Свободные слоты к психологам/);
 assert.doesNotMatch(messages()[0].payload.text, /^CU CareSlot/);
 assert.match(messages()[0].payload.text, /16 ноября 2030 — 11:15, 14:00/);
+assert.match(messages()[0].payload.text, /Светлана Шутькова · очно · Центральный телеграф, медблок/);
 assert.match(messages()[0].payload.text, /Лилия Павлова · онлайн\nРегистрация пока закрыта/);
 const mainButtons = messages()[0].payload.reply_markup.inline_keyboard;
 assert.equal(mainButtons[1][0].text, 'Страница Светланы');
@@ -319,5 +320,20 @@ context.handleTelegram({update_id: 504, callback_query: {id: 'admin-denied',
   from: {id: 999}, data: 'admin_users_0',
   message: {chat: {id: 999, type: 'private'}, message_id: adminMessageId}}}, props);
 assert.equal(edits().length, 0, 'other users cannot open admin pages');
+
+// A change of venue alone must update the report and count as a scheduled change.
+calls.length = 0;
+const moved = {...changedAgain, checked_at: checkedAt(8), source: 'schedule',
+  events: {...changedAgain.events, svetlana: {...changedAgain.events.svetlana,
+    mode: 'очно · другой корпус'}}};
+context.handleWorkflow(moved, props);
+assert.equal(messages().length, 1);
+assert.equal(messages()[0].payload.chat_id, '101');
+assert.match(messages()[0].payload.text, /Светлана Шутькова · очно · другой корпус/);
+assert.doesNotMatch(messages()[0].payload.text, /кабинет 406/);
+calls.length = 0;
+releaseDelayed();
+context.handleWorkflow({...moved, checked_at: checkedAt(9)}, props);
+assert.equal(messages().length, 0, 'unchanged venue and slots stay quiet');
 
 console.log('Apps Script integration tests passed');

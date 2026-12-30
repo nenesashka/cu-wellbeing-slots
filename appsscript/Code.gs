@@ -5,7 +5,7 @@ const BROADCAST_BATCH_SIZE = 12;
 const PRIORITY_DELAY_MS = 60 * 60 * 1000;
 const PRIORITY_PAIRING_HASH = 'c387ea139e611b670ea74a211ba8d73d4a7e990feaae411c19235549a6fe2dd1';
 const EVENTS = [
-  {key: 'svetlana', name: 'Светлана Шутькова', mode: 'очно · кабинет 406', url: 'https://cu-events.timepad.ru/event/3219855/'},
+  {key: 'svetlana', name: 'Светлана Шутькова', mode: 'очно', url: 'https://cu-events.timepad.ru/event/3219855/'},
   {key: 'lilia', name: 'Лилия Павлова', mode: 'онлайн', url: 'https://cu-events.timepad.ru/event/3558805/'}
 ];
 const MONTHS_RU = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
@@ -209,6 +209,8 @@ function validateResult(payload) {
     if (typeof item.registration_open !== 'boolean' || !Array.isArray(item.slots)) {
       throw new Error('Invalid event result');
     }
+    if (item.mode !== undefined && (typeof item.mode !== 'string' || item.mode.length > 100 ||
+        /[\u0000-\u001f\u007f]/.test(item.mode))) throw new Error('Invalid appointment format');
     const slots = item.slots.map(function(slot) {
       if (!/^\d+$/.test(String(slot.id)) || !Number.isFinite(Date.parse(slot.start))) {
         throw new Error('Invalid slot');
@@ -217,7 +219,8 @@ function validateResult(payload) {
     }).filter(function(slot) { return Date.parse(slot.start) > Date.now(); })
       .sort(function(a, b) { return Date.parse(a.start) - Date.parse(b.start); });
     if (!item.registration_open && slots.length) throw new Error('Closed event has slots');
-    result.events[event.key] = {registrationOpen: item.registration_open, slots: slots};
+    result.events[event.key] = {registrationOpen: item.registration_open, slots: slots,
+      mode: item.mode || event.mode};
   });
   return result;
 }
@@ -252,9 +255,10 @@ function handleWorkflow(payload, props) {
         props.setProperty(prefix + 'STATUS', 'error');
       } else {
         const status = item.registrationOpen ? 'open' : 'closed';
-        signature = hashSlots(item.slots) + ':' + status;
+        signature = hashSlots(item.slots) + ':' + status + ':' + hashText(item.mode);
         props.setProperty(prefix + 'STATUS', status);
         props.setProperty(prefix + 'SIGNATURE', signature);
+        props.setProperty(prefix + 'MODE', item.mode);
         props.setProperty(prefix + 'CHECKED_AT', result.checkedAt);
         writeSlots(props, event.key, item.slots);
       }
@@ -442,6 +446,7 @@ function readState(props) {
     state[event.key] = {
       status: props.getProperty(prefix + 'STATUS') || 'unknown',
       checkedAt: props.getProperty(prefix + 'CHECKED_AT') || '',
+      mode: props.getProperty(prefix + 'MODE') || event.mode,
       slots: readSlots(props, event.key)
     };
   });
@@ -464,7 +469,7 @@ function formatReport(state) {
 }
 
 function formatEvent(event, item) {
-  const heading = event.name + ' · ' + event.mode;
+  const heading = event.name + ' · ' + (item && item.mode || event.mode);
   if (!item || item.status === 'unknown') return heading + '\nДанные пока не получены.';
   if (item.status === 'error') return heading + '\n⚠️ Не удалось обновить данные.' +
     (item.checkedAt ? ' Последняя успешная проверка: ' + dateLabel(item.checkedAt) + ' по Москве.' : '');

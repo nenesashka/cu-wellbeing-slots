@@ -20,6 +20,23 @@ DATA_PATTERN = re.compile(r"\(function\(\)\{\s*return\s+(\{[\s\S]*?\});\s*\}\)\(
 MODEL_CALLBACK = "careSlotCallback"
 
 
+def appointment_mode(name):
+    if not isinstance(name, str):
+        return ""
+    match = re.search(r"\(([^()\r\n]{1,100})\)\s*$", name)
+    if not match:
+        return ""
+    kind, separator, place = " ".join(match.group(1).split()).partition(",")
+    kind = kind.strip().casefold()
+    if kind in ("оффлайн", "офлайн", "очно"):
+        kind = "очно"
+    elif kind == "онлайн":
+        kind = "онлайн"
+    else:
+        return ""
+    return kind + (" · " + place.strip() if separator and place.strip() else "")
+
+
 def fetch_url(url, timeout):
     request = urllib.request.Request(
         url, headers={"User-Agent": "Mozilla/5.0 (compatible; CareSlot/2.0)"}
@@ -56,7 +73,8 @@ def parse_event_data(data, event_id, now=None):
     slots.sort(key=lambda slot: slot["start"])
     # Recurring child appointments can be bookable even when the parent event
     # reports reg_open=false. The actual child ticket state takes precedence.
-    return {"registration_open": registration_open or bool(slots), "slots": slots}
+    return {"registration_open": registration_open or bool(slots),
+            "slots": slots, "mode": appointment_mode(data.get("name"))}
 
 
 def parse_event(html, event_id, now=None):
