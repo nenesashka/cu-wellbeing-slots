@@ -144,7 +144,9 @@ def main():
 
     deliver({"started_at": started_at,
              "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-             "source": os.environ.get("CHECK_SOURCE", ""), "events": results})
+             "source": os.environ.get("CHECK_SOURCE", ""),
+             "scheduled_at": os.environ.get("SCHEDULED_AT", ""),
+             "events": results})
     if any("error" in result for result in results.values()):
         raise RuntimeError("One or more appointment checks failed")
     print("Check completed: " + ", ".join(

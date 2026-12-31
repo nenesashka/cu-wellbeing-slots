@@ -84,6 +84,17 @@ class CheckTests(unittest.TestCase):
         self.assertLessEqual(dt.datetime.fromisoformat(delivered[0]["started_at"]),
                              dt.datetime.fromisoformat(delivered[0]["checked_at"]))
 
+    def test_scheduled_dispatch_carries_timer_timestamp(self):
+        delivered = []
+        result = {"registration_open": False, "slots": [], "mode": "онлайн"}
+        with mock.patch.object(check, "check_event", return_value=result), \
+             mock.patch.object(check, "deliver", side_effect=delivered.append), \
+             mock.patch.dict(os.environ, {"CHECK_SOURCE": "schedule",
+                                       "SCHEDULED_AT": "2027-01-02T06:22:00Z"}):
+            check.main()
+        self.assertEqual(delivered[0]["source"], "schedule")
+        self.assertEqual(delivered[0]["scheduled_at"], "2027-01-02T06:22:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()

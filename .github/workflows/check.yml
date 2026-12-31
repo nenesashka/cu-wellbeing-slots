@@ -1,9 +1,11 @@
 name: Check psychologist appointments
 on:
-  schedule:
-    # 09:07 and 21:07 Moscow time (UTC+3 year-round).
-    - cron: '7 6,18 * * *'
   workflow_dispatch:
+    inputs:
+      scheduled_at:
+        description: 'UTC dispatch timestamp from the Apps Script timer; empty for manual checks'
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -15,7 +17,8 @@ jobs:
     timeout-minutes: 7
     env:
       DELIVERY_URL: ${{ secrets.DELIVERY_URL }}
-      CHECK_SOURCE: ${{ github.event_name }}
+      CHECK_SOURCE: ${{ inputs.scheduled_at && 'schedule' || 'workflow_dispatch' }}
+      SCHEDULED_AT: ${{ inputs.scheduled_at }}
     steps:
       - uses: actions/checkout@v7
       - name: Fetch Timepad and deliver available slots

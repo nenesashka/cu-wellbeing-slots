@@ -14,7 +14,9 @@ const props = {
 const calls = [];
 let nextMessageId = 500;
 let dispatches = 0;
+const dispatchCalls = [];
 const triggers = [];
+let nextTriggerId = 1;
 const context = {
   console,
   PropertiesService: {getScriptProperties: () => props},
@@ -23,8 +25,14 @@ const context = {
     getProjectTriggers: () => triggers,
     newTrigger(name) { return {timeBased() { return this; }, after(delay) {
       this.delay = delay; return this;
-    }, create() { const trigger = {getHandlerFunction: () => name,
-      getUniqueId: () => String(triggers.length + 1), delay: this.delay};
+    }, atHour(hour) { this.hour = hour; return this; }, nearMinute(minute) {
+      this.minute = minute; return this;
+    }, everyDays(days) { this.days = days; return this; }, inTimezone(zone) {
+      this.zone = zone; return this;
+    }, create() { const triggerId = String(nextTriggerId++);
+      const trigger = {getHandlerFunction: () => name,
+      getUniqueId: () => triggerId, delay: this.delay,
+      hour: this.hour, minute: this.minute, days: this.days, zone: this.zone};
       triggers.push(trigger); return trigger; }}; },
     deleteTrigger(trigger) { const index = triggers.indexOf(trigger); if (index >= 0) triggers.splice(index, 1); }
   },
@@ -50,12 +58,13 @@ const source = fs.readFileSync(path.join(__dirname, '../appsscript/Code.gs'), 'u
   .replace(/const PRIORITY_PAIRING_HASH = '[a-f0-9]+';/,
     `const PRIORITY_PAIRING_HASH = '${testPairingHash}';`);
 vm.runInContext(source, context);
+const realDispatchCheck = context.dispatchCheck;
 context.telegramApi = (method, payload) => {
   const result = method === 'sendMessage' ? {message_id: nextMessageId++} : true;
   calls.push({method, payload, result});
   return {ok: true, result};
 };
-context.dispatchCheck = () => { dispatches++; };
+context.dispatchCheck = (_props, scheduledAt) => { dispatches++; dispatchCalls.push(scheduledAt || ''); };
 const messages = () => calls.filter(x => x.method === 'sendMessage');
 const edits = () => calls.filter(x => x.method === 'editMessageText');
 context.handleTelegram({update_id: 1, message: {chat: {id: 101, type: 'private'},
@@ -80,9 +89,11 @@ assert.equal(messages()[0].payload.text, 'Команда недоступна.')
 calls.length = 0;
 const now = new Date();
 const checkedAt = seconds => new Date(now.getTime() + seconds * 1000).toISOString();
-assert.equal(context.scheduledDelayMs('2026-10-25T06:39:14Z'), (32 * 60 + 14) * 1000);
+assert.equal(context.scheduledDelayMs('2026-10-25T06:39:14Z', '2026-10-25T06:22:00Z'),
+  (17 * 60 + 14) * 1000);
 const base = {
   checked_at: checkedAt(0),
+  scheduled_at: checkedAt(-1),
   source: 'schedule',
   events: {
     svetlana: {registration_open: true, mode: 'очно · Центральный телеграф, медблок', slots: [
@@ -93,19 +104,26 @@ const base = {
   }
 };
 
+const delayedTriggers = () => triggers.filter(x => x.getHandlerFunction() === 'deliverDelayedBroadcast');
+const scheduleTriggers = () => triggers.filter(x => x.getHandlerFunction() === 'runScheduledCheck');
 function releaseDelayed() {
   const queued = JSON.parse(values.PRIORITY_PENDING);
   assert(queued.dueAt >= queued.sentAt + 60 * 60 * 1000);
   queued.dueAt = Date.now() - 1;
   values.PRIORITY_PENDING = JSON.stringify(queued);
-  context.deliverDelayedBroadcast({triggerUid: triggers[0].getUniqueId()});
+  context.deliverDelayedBroadcast({triggerUid: delayedTriggers()[0].getUniqueId(),
+    now: '2027-01-02T07:00:00Z'});
 }
 
 // First scheduled result goes to the priority subscriber immediately.
 context.handleWorkflow(base, props);
 assert.equal(messages().length, 1);
 assert.equal(messages()[0].payload.chat_id, '101');
-assert.equal(triggers.length, 1);
+assert.equal(delayedTriggers().length, 1);
+assert.equal(scheduleTriggers().length, 2);
+assert.deepEqual(scheduleTriggers().map(x => x.hour), [9, 21]);
+assert(scheduleTriggers().every(x => x.minute === 22 && x.days === 1 && x.zone === 'Europe/Moscow'));
+assert.equal(values.SCHEDULE_VERSION, '1');
 assert.match(messages()[0].payload.text, /^Свободные слоты к психологам/);
 assert.doesNotMatch(messages()[0].payload.text, /^CU CareSlot/);
 assert.match(messages()[0].payload.text, /16 ноября 2030 — 11:15, 14:00/);
@@ -118,11 +136,18 @@ assert.equal(mainButtons[3][0].callback_data, 'help');
 assert.equal(mainButtons.flat().some(button => ['svetlana', 'lilia'].includes(button.callback_data)), false);
 assert.equal(calls.filter(x => x.method === 'setMyCommands').length, 1);
 calls.length = 0;
-context.deliverDelayedBroadcast({triggerUid: triggers[0].getUniqueId()});
+context.deliverDelayedBroadcast({triggerUid: delayedTriggers()[0].getUniqueId()});
 assert.equal(messages().length, 0, 'other users receive nothing before the full hour');
-assert.equal(triggers.length, 1, 'an early trigger is rescheduled');
+assert.equal(delayedTriggers().length, 1, 'an early trigger is rescheduled');
+const overnight = JSON.parse(values.PRIORITY_PENDING);
+overnight.dueAt = Date.now() - 1;
+values.PRIORITY_PENDING = JSON.stringify(overnight);
+context.deliverDelayedBroadcast({triggerUid: delayedTriggers()[0].getUniqueId(),
+  now: '2027-01-02T00:30:00Z'});
+assert.equal(messages().length, 0, 'an overnight general broadcast waits until morning');
+assert.equal(JSON.parse(values.PRIORITY_PENDING).dueAt, Date.parse('2027-01-02T07:00:00Z'));
 releaseDelayed();
-assert.equal(triggers.length, 0);
+assert.equal(delayedTriggers().length, 0);
 calls.length = 0;
 context.handleWorkflow(base, props);
 assert.equal(calls.length, 0, 'duplicate workflow result stays quiet');
@@ -213,7 +238,7 @@ context.handleWorkflow({...changed, checked_at: checkedAt(4.1), source: 'schedul
   events: {svetlana: {error: 'source_unavailable'},
     lilia: {error: 'source_unavailable'}}}, props);
 assert.equal(messages().length, 0, 'a failed scheduled source cannot trigger a broadcast');
-assert.equal(triggers.length, 0);
+assert.equal(delayedTriggers().length, 0);
 assert.equal(values.EV_LILIA_STATUS, 'error');
 context.handleWorkflow({...changed, checked_at: checkedAt(4.2), source: 'schedule'}, props);
 assert.equal(messages().length, 0, 'recovery with unchanged slots stays quiet');
@@ -335,5 +360,39 @@ calls.length = 0;
 releaseDelayed();
 context.handleWorkflow({...moved, checked_at: checkedAt(9)}, props);
 assert.equal(messages().length, 0, 'unchanged venue and slots stay quiet');
+
+// A severely delayed cloud job updates the cache without a surprise broadcast.
+calls.length = 0;
+const late = {...moved, checked_at: checkedAt(10), scheduled_at: checkedAt(-7200),
+  events: {...moved.events, lilia: {registration_open: true, mode: 'онлайн',
+    slots: [{id: '90', start: '2030-11-18T11:15:00+03:00'}]}}};
+context.handleWorkflow(late, props);
+assert.equal(messages().length, 0);
+assert.equal(JSON.parse(values.METRICS_LAST_CHECK).source, 'late_schedule');
+context.handleWorkflow({...late, checked_at: checkedAt(11), scheduled_at: checkedAt(-1)}, props);
+assert.equal(messages().length, 1, 'next timely check reports the change');
+calls.length = 0;
+releaseDelayed();
+
+const beforeTimer = dispatches;
+context.runScheduledCheck('2027-01-02T06:22:00Z');
+assert.equal(dispatches, beforeTimer + 1);
+assert.equal(dispatchCalls.at(-1), '2027-01-02T06:22:00.000Z');
+context.runScheduledCheck('2027-01-02T06:23:00Z');
+assert.equal(dispatches, beforeTimer + 1, 'same morning window is dispatched once');
+context.runScheduledCheck('2027-01-02T18:22:00Z');
+assert.equal(dispatches, beforeTimer + 2, 'evening window is dispatched separately');
+context.runScheduledCheck('2027-01-03T02:22:00Z');
+assert.equal(dispatches, beforeTimer + 2, 'timer outside the two windows does nothing');
+
+let dispatchedPayload;
+context.UrlFetchApp.fetch = (_url, options) => {
+  dispatchedPayload = JSON.parse(options.payload);
+  return {getResponseCode: () => 204};
+};
+realDispatchCheck(props, '2027-01-02T06:22:00.000Z');
+assert.equal(dispatchedPayload.inputs.scheduled_at, '2027-01-02T06:22:00.000Z');
+realDispatchCheck(props);
+assert.equal(dispatchedPayload.inputs, undefined, 'manual checks carry no schedule marker');
 
 console.log('Apps Script integration tests passed');

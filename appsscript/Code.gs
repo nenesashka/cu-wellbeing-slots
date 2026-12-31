@@ -3,6 +3,7 @@ const GITHUB_DISPATCH_URL = 'https://api.github.com/repos/nenesashka/cu-wellbein
 const MOSCOW_TZ = 'Europe/Moscow';
 const BROADCAST_BATCH_SIZE = 12;
 const PRIORITY_DELAY_MS = 60 * 60 * 1000;
+const MAX_SCHEDULE_AGE_MS = 90 * 60 * 1000;
 const PRIORITY_PAIRING_HASH = 'c387ea139e611b670ea74a211ba8d73d4a7e990feaae411c19235549a6fe2dd1';
 const EVENTS = [
   {key: 'svetlana', name: 'Светлана Шутькова', mode: 'очно', url: 'https://cu-events.timepad.ru/event/3219855/'},
@@ -197,8 +198,14 @@ function validateResult(payload) {
   if (checkedAt.getTime() > Date.now() + 300000) throw new Error('Future result');
   const startedAt = Number.isFinite(Date.parse(payload.started_at)) ?
     new Date(payload.started_at).toISOString() : '';
+  const scheduledAt = Number.isFinite(Date.parse(payload.scheduled_at)) ?
+    new Date(payload.scheduled_at).toISOString() : '';
+  const scheduleAge = scheduledAt ? Date.now() - Date.parse(scheduledAt) : Infinity;
+  const source = payload.source === 'schedule' &&
+    (!scheduledAt || scheduleAge < 0 || scheduleAge > MAX_SCHEDULE_AGE_MS) ?
+    'late_schedule' : payload.source;
   const result = {checkedAt: checkedAt.toISOString(), startedAt: startedAt,
-    source: payload.source, events: {}};
+    scheduledAt: scheduledAt, source: source, events: {}};
   EVENTS.forEach(function(event) {
     const item = payload.events[event.key];
     if (!item || typeof item !== 'object') throw new Error('Missing event result');
@@ -273,15 +280,16 @@ function handleWorkflow(payload, props) {
     state = readState(props);
     const sourceErrors = EVENTS.filter(function(event) { return !!result.events[event.key].error; });
     const durationMs = result.startedAt ? Math.max(0, Date.parse(result.checkedAt) - Date.parse(result.startedAt)) : 0;
-    const scheduleDelay = result.source === 'schedule' ? scheduledDelayMs(result.startedAt) : 0;
+    const isScheduled = result.source === 'schedule' || result.source === 'late_schedule';
+    const scheduleDelay = isScheduled ? scheduledDelayMs(result.startedAt, result.scheduledAt) : 0;
     const manualWait = result.source === 'workflow_dispatch' && lastDispatchMs ?
       Math.max(0, Date.now() - lastDispatchMs) : 0;
     addMetricsLocked(props, {checks: 1,
       manualChecks: result.source === 'workflow_dispatch' ? 1 : 0,
-      scheduledChecks: result.source === 'schedule' ? 1 : 0,
+      scheduledChecks: isScheduled ? 1 : 0,
       sourceErrors: sourceErrors.length,
       durationSumMs: durationMs, durationCount: durationMs ? 1 : 0,
-      scheduleDelaySumMs: scheduleDelay, scheduleDelayCount: result.source === 'schedule' && result.startedAt ? 1 : 0,
+      scheduleDelaySumMs: scheduleDelay, scheduleDelayCount: isScheduled && result.startedAt && result.scheduledAt ? 1 : 0,
       manualWaitSumMs: manualWait, manualWaitCount: manualWait ? 1 : 0}, Date.now());
     sourceErrors.forEach(function(event) { appendErrorLocked(props, 'Источник', event.name); });
     const checkSummary = {
@@ -292,7 +300,7 @@ function handleWorkflow(payload, props) {
       lilia: result.events.lilia.error ? 'ошибка' : result.events.lilia.slots.length + ' слотов'
     };
     props.setProperty('METRICS_LAST_CHECK', JSON.stringify(checkSummary));
-    if (result.source === 'schedule') props.setProperty('METRICS_LAST_SCHEDULE', JSON.stringify(checkSummary));
+    if (isScheduled) props.setProperty('METRICS_LAST_SCHEDULE', JSON.stringify(checkSummary));
     if (result.source === 'workflow_dispatch') props.setProperty('METRICS_LAST_MANUAL', JSON.stringify(checkSummary));
     if (result.source === 'schedule' && broadcastChanged) {
       props.setProperty('PRIORITY_PENDING', JSON.stringify({
@@ -307,6 +315,7 @@ function handleWorkflow(payload, props) {
   }
   pending.forEach(function(item) { deliverPending(item, state); });
   maybeConfigureBotProfile(props);
+  ensureSchedule(props);
 }
 
 function deliverPending(item, state) {
@@ -406,10 +415,20 @@ function deliverDelayedBroadcast(e) {
       earlyDueAt = queued.dueAt;
       queued = null;
     } else if (queued) {
-      owner = props.getProperty('PRIORITY_CHAT_ID');
-      subscribers = Object.keys(props.getProperties()).filter(function(key) { return /^SUB_\d+$/.test(key); })
-        .map(function(key) { return key.slice(4); }).filter(function(chatId) { return chatId !== owner; });
-      props.deleteProperty('PRIORITY_PENDING');
+      const current = e && e.now ? new Date(e.now) : new Date();
+      const hour = Number(Utilities.formatDate(current, MOSCOW_TZ, 'HH:mm').slice(0, 2));
+      if (hour < 8) {
+        const day = Utilities.formatDate(current, MOSCOW_TZ, 'yyyy-MM-dd');
+        earlyDueAt = Date.parse(day + 'T10:00:00+03:00');
+        queued.dueAt = earlyDueAt;
+        props.setProperty('PRIORITY_PENDING', JSON.stringify(queued));
+        queued = null;
+      } else {
+        owner = props.getProperty('PRIORITY_CHAT_ID');
+        subscribers = Object.keys(props.getProperties()).filter(function(key) { return /^SUB_\d+$/.test(key); })
+          .map(function(key) { return key.slice(4); }).filter(function(chatId) { return chatId !== owner; });
+        props.deleteProperty('PRIORITY_PENDING');
+      }
     }
   } finally { lock.releaseLock(); }
   if (e && e.triggerUid) ScriptApp.getProjectTriggers().forEach(function(trigger) {
@@ -532,15 +551,57 @@ function dateLabel(value) {
   return Utilities.formatDate(new Date(value), MOSCOW_TZ, 'dd.MM.yyyy HH:mm');
 }
 
-function dispatchCheck(props) {
+function dispatchCheck(props, scheduledAt) {
   const token = props.getProperty('GITHUB_TOKEN');
   if (!token) throw new Error('GitHub token unavailable');
+  const request = {ref: 'main'};
+  if (scheduledAt) request.inputs = {scheduled_at: scheduledAt};
   const response = UrlFetchApp.fetch(GITHUB_DISPATCH_URL, {
-    method: 'post', contentType: 'application/json', payload: JSON.stringify({ref: 'main'}),
+    method: 'post', contentType: 'application/json', payload: JSON.stringify(request),
     muteHttpExceptions: true, timeoutSeconds: 15,
     headers: {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'User-Agent': 'CareSlot'}
   });
   if (response.getResponseCode() !== 204) throw new Error('GitHub dispatch failed');
+}
+
+function ensureSchedule(props) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const installed = ScriptApp.getProjectTriggers().filter(function(trigger) {
+      return trigger.getHandlerFunction() === 'runScheduledCheck';
+    });
+    if (props.getProperty('SCHEDULE_VERSION') === '1' && installed.length === 2) return;
+    installed.forEach(function(trigger) { ScriptApp.deleteTrigger(trigger); });
+    [9, 21].forEach(function(hour) {
+      ScriptApp.newTrigger('runScheduledCheck').timeBased().atHour(hour)
+        .nearMinute(22).everyDays(1).inTimezone(MOSCOW_TZ).create();
+    });
+    props.setProperty('SCHEDULE_VERSION', '1');
+  } finally { lock.releaseLock(); }
+}
+
+function runScheduledCheck(instant) {
+  const props = PropertiesService.getScriptProperties();
+  const now = typeof instant === 'string' ? new Date(instant) : new Date();
+  const hour = Number(Utilities.formatDate(now, MOSCOW_TZ, 'HH:mm').slice(0, 2));
+  if (hour !== 9 && hour !== 21) return;
+  const windowKey = Utilities.formatDate(now, MOSCOW_TZ, 'yyyyMMdd') + '-' + hour;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    if (props.getProperty('LAST_SCHEDULE_WINDOW') === windowKey) return;
+    props.setProperty('LAST_SCHEDULE_WINDOW', windowKey);
+  } finally { lock.releaseLock(); }
+  try { dispatchCheck(props, now.toISOString()); }
+  catch (error) {
+    lock.waitLock(10000);
+    try {
+      if (props.getProperty('LAST_SCHEDULE_WINDOW') === windowKey) props.deleteProperty('LAST_SCHEDULE_WINDOW');
+    } finally { lock.releaseLock(); }
+    recordError('Таймер проверки', String(error.name || 'Error'));
+    throw error;
+  }
 }
 
 function failDispatch(props) {
@@ -814,15 +875,11 @@ function appendErrorLocked(props, kind, detail) {
   props.setProperty('ADMIN_ERRORS', JSON.stringify(items.slice(-20)));
 }
 
-function scheduledDelayMs(startedAt) {
+function scheduledDelayMs(startedAt, scheduledAt) {
   const started = Date.parse(startedAt || '');
-  if (!Number.isFinite(started)) return 0;
-  const day = Utilities.formatDate(new Date(started), MOSCOW_TZ, 'yyyy-MM-dd');
-  const morning = Date.parse(day + 'T09:07:00+03:00');
-  const evening = Date.parse(day + 'T21:07:00+03:00');
-  const expected = started >= evening ? evening : started >= morning ? morning : evening - 86400000;
-  const delay = started - expected;
-  return delay >= 0 && delay < 6 * 3600000 ? delay : 0;
+  const scheduled = Date.parse(scheduledAt || '');
+  if (!Number.isFinite(started) || !Number.isFinite(scheduled)) return 0;
+  return Math.max(0, started - scheduled);
 }
 
 function trackUserLocked(props, chatId, user, action) {
@@ -945,14 +1002,14 @@ function adminView(action, props) {
         Math.max(1, metric(today, 'durationCount'))) + '\n' +
       'Среднее ожидание /check: ' + durationLabel(metric(today, 'manualWaitSumMs') /
         Math.max(1, metric(today, 'manualWaitCount'))) + '\n' +
-      'Среднее от расписания до старта: ' + durationLabel(metric(today, 'scheduleDelaySumMs') /
+      'Среднее от таймера до старта: ' + durationLabel(metric(today, 'scheduleDelaySumMs') /
         Math.max(1, metric(today, 'scheduleDelayCount'))) + '\n\n' +
       'С начала учёта: ' + metric(total, 'checks') + ' проверок · ' +
       metric(total, 'manualRequests') + ' ручных запросов\n\n' +
       'Последняя: ' + (last.checkedAt ? dateLabel(last.checkedAt) + ' МСК' : 'нет данных') + '\n' +
-      'Тип: ' + (last.source === 'schedule' ? 'плановая' : last.source === 'workflow_dispatch' ? 'ручная' : '—') + '\n' +
+      'Тип: ' + (last.source === 'schedule' ? 'плановая' : last.source === 'late_schedule' ? 'плановая с опозданием' : last.source === 'workflow_dispatch' ? 'ручная' : '—') + '\n' +
       'Работа проверки: ' + durationLabel(last.durationMs) + '\n' +
-      'Последнее от расписания до старта: ' + durationLabel(scheduled.scheduleDelayMs) + '\n' +
+      'Последнее от таймера до старта: ' + durationLabel(scheduled.scheduleDelayMs) + '\n' +
       'Последнее ожидание /check: ' + durationLabel(manual.manualWaitMs) + '\n' +
       'Светлана: ' + (last.svetlana || '—') + ' · Лилия: ' + (last.lilia || '—'),
       keyboard: adminKeyboard('checks')};
